@@ -3,6 +3,7 @@ namespace Budgetcontrol\Entry\Controller;
 
 use Budgetcontrol\Entry\Entity\Filter;
 use Budgetcontrol\Entry\Entity\Order;
+use Budgetcontrol\Entry\Service\BankCategoryMemory;
 use Budgetcontrol\Library\Entity\Entry as EntityEntry;
 use Budgetcontrol\Library\Model\Entry;
 use Budgetcontrol\Library\Model\EntryInterface;
@@ -18,17 +19,63 @@ class Controller {
     /**
      * A manually edited bank entry keeps its import marker, but loses its sync label.
      */
-    protected function withoutSyncLabelForEditedImport($entry, array $labels): array
+    private function withoutSyncLabelForEditedImport(Entry $entry, array $labels): array
     {
-        if (!DB::table('sync_imported_expenses')->where('workspace_id', $entry->workspace_id)->where('entry_uuid', $entry->uuid)->exists()) {
-            return $labels;
-        }
         $syncIds = array_map('intval', Label::where('workspace_id', $entry->workspace_id)->whereRaw('LOWER(name) = ?', ['sync'])->pluck('id')->all());
         return array_values(array_filter($labels, static function ($label) use ($syncIds) {
             $name = $label['name'] ?? '';
             return !(is_string($name) && strtolower($name) === 'sync')
                 && !in_array((int) ($label['id'] ?? $name), $syncIds, true);
         }));
+    }
+
+    protected function updateCategorizedEntry(Entry $model, array $data, array $args): Response
+    {
+        $this->workspaceId = $args['wsid'];
+
+        return DB::connection()->transaction(function () use ($model, $data, $args) {
+            $entry = $model->newQuery()->where('workspace_id', $this->workspaceId)
+                ->where('uuid', $args['uuid'])->lockForUpdate()->first();
+            if ($entry === null) {
+                return response([], 404);
+            }
+
+            $data['planned'] = $this->isPlanned($data['date_time']);
+            $labels = $data['labels'] ?? [];
+            $import = DB::table('sync_imported_expenses')->where('workspace_id', $entry->workspace_id)
+                ->where('entry_uuid', $entry->uuid);
+            $marker = $import->lockForUpdate()->first();
+            $categoryId = (int) $entry->category_id;
+            $type = $entry->type;
+            $memory = [];
+            if ($marker !== null) {
+                $labels = $this->withoutSyncLabelForEditedImport($entry, $labels);
+                // The sync label is removed on the first edit. While present, a legacy entry still has the bank note.
+                if ($marker->bank_note_signature === null && $entry->labels()->where('name', 'sync')->exists()) {
+                    $memory['bank_note_signature'] = BankCategoryMemory::signature($this->workspaceId, $entry->note);
+                }
+            }
+
+            $entry->update($data);
+            if ($marker !== null) {
+                if ($type !== $entry->type) {
+                    $memory['category_corrected'] = false;
+                } elseif ((int) $entry->category_id !== $categoryId) {
+                    $memory['category_corrected'] = true;
+                }
+                if ($memory !== []) {
+                    $import->update($memory);
+                }
+            }
+
+            $entry->labels()->detach();
+            foreach ($labels as $labelData) {
+                $label = $this->createOrGetLabel($labelData['name'], $labelData['color']);
+                $entry->labels()->attach($label);
+            }
+
+            return response($entry->toArray());
+        });
     }
 
     private readonly EntryInterface $oldEntry;

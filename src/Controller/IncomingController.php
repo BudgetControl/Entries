@@ -79,36 +79,7 @@ class IncomingController extends Controller
     public function update(Request $request, Response $response, $argv): Response
     {
         $this->validate($request);
-        $this->workspaceId = $argv['wsid'];
-
-        $wsId = $argv['wsid'];
-        $entryId = $argv['uuid'];
-        $entries = Income::where('workspace_id', $wsId)->where('uuid', $entryId)->get();
-        $oldEntry = clone $entries->first();
-
-        if ($entries->isEmpty()) {
-            return response([], 404);
-        }
-
-        $entry = $entries->first();
-
-        $data = $request->getParsedBody();
-        $data['planned'] = $this->isPlanned($data['date_time']);
-        $data['labels'] = $this->withoutSyncLabelForEditedImport($entry, $data['labels'] ?? []);
-        
-        $entry->update($data);
-
-        $entry->labels()->detach();
-        if(!empty($data['labels'])) {
-            foreach($data['labels'] as $label) {
-                $label = $this->createOrGetLabel($label['name'], $label['color']);
-                $entry->labels()->attach($label);
-            }
-        }
-        
-        return response(
-            $entry->toArray()
-        );
+        return $this->updateCategorizedEntry(new Income(), $request->getParsedBody(), $argv);
     }
 
     protected function validate(Request|array $request) 
