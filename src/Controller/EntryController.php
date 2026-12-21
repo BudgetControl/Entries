@@ -16,7 +16,7 @@ class EntryController extends Controller
         $per_page = $request->getQueryParams()['per_page'] ?? 10;
 
         $wsId = $argv['wsid'];
-        $entries = Entry::WithRelations()->where('workspace_id', $wsId)
+        $entries = Entry::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)
                  ->orderBy('date_time', 'desc');
 
         if(!is_null(@$request->getQueryParams()['filters'])) {

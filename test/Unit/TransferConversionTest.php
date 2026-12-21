@@ -172,4 +172,59 @@ class TransferConversionTest extends TestCase
         self::assertSame(404, $this->update('expense-uuid')->getStatusCode());
         self::assertSame(1, DB::table('entries')->count());
     }
+
+    public function test_creation_rolls_back_the_source_when_the_counterpart_fails(): void
+    {
+        DB::statement("CREATE TRIGGER reject_positive BEFORE INSERT ON entries WHEN NEW.amount > 0 BEGIN SELECT RAISE(ABORT, 'counterpart failed'); END");
+        $request = (new ServerRequestFactory())->createServerRequest('POST', '/')->withParsedBody([
+            'amount' => 50, 'currency_id' => 2, 'payment_type' => 3, 'transfer_id' => 12,
+            'date_time' => '2026-11-19T12:00:00+00:00', 'confirmed' => true,
+            'account_id' => 277, 'category_id' => 0,
+        ]);
+        try {
+            (new TransferController())->create($request, new Response(), ['wsid' => 7]);
+            self::fail('Expected the counterpart insert to fail');
+        } catch (\Illuminate\Database\QueryException $error) {
+            self::assertStringContainsString('counterpart failed', $error->getMessage());
+        }
+        self::assertSame(1, DB::table('entries')->count());
+        self::assertSame(0, DB::table('entries')->where('type', 'transfer')->count());
+    }
+
+    public function test_generic_deletion_removes_both_halves_and_is_safe_to_retry(): void
+    {
+        $this->update('expense-uuid', 7, ['transfer_id' => 12]);
+        $controller = new \Budgetcontrol\Entry\Controller\EntryController();
+        $request = (new ServerRequestFactory())->createServerRequest('DELETE', '/');
+        self::assertSame(204, $controller->delete($request, new Response(), ['wsid' => 7, 'uuid' => 'expense-uuid'])->getStatusCode());
+        self::assertSame(0, DB::table('entries')->whereNull('deleted_at')->count());
+        self::assertSame(404, $controller->delete($request, new Response(), ['wsid' => 7, 'uuid' => 'expense-uuid'])->getStatusCode());
+    }
+
+    public function test_deletion_rolls_back_both_halves_if_the_second_delete_fails(): void
+    {
+        $this->update('expense-uuid', 7, ['transfer_id' => 12]);
+        $last = DB::table('entries')->orderByDesc('uuid')->value('uuid');
+        $quoted = DB::connection()->getPdo()->quote($last);
+        DB::statement("CREATE TRIGGER reject_delete BEFORE UPDATE OF deleted_at ON entries WHEN OLD.uuid = $quoted AND NEW.deleted_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'delete failed'); END");
+        try {
+            $request = (new ServerRequestFactory())->createServerRequest('DELETE', '/');
+            (new TransferController())->delete($request, new Response(), ['wsid' => 7, 'uuid' => 'expense-uuid']);
+            self::fail('Expected the second deletion to fail');
+        } catch (\Illuminate\Database\QueryException $error) {
+            self::assertStringContainsString('delete failed', $error->getMessage());
+        }
+        self::assertSame(2, DB::table('entries')->whereNull('deleted_at')->count());
+    }
+
+    public function test_both_halves_of_a_future_transfer_are_planned(): void
+    {
+        $request = (new ServerRequestFactory())->createServerRequest('POST', '/')->withParsedBody([
+            'amount' => 50, 'currency_id' => 2, 'payment_type' => 3, 'transfer_id' => 12,
+            'date_time' => '2099-11-19T12:00:00+00:00', 'confirmed' => true,
+            'account_id' => 277, 'category_id' => 0,
+        ]);
+        self::assertSame(201, (new TransferController())->create($request, new Response(), ['wsid' => 7])->getStatusCode());
+        self::assertSame(2, DB::table('entries')->where('type', 'transfer')->where('planned', true)->count());
+    }
 }

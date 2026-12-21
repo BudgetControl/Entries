@@ -1,6 +1,8 @@
 <?php
 namespace Budgetcontrol\Entry\Controller;
 
+use Illuminate\Database\Capsule\Manager as DB;
+
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Budgetcontrol\Library\Model\Income;
@@ -19,7 +21,7 @@ class IncomingController extends Controller
         $planned = (bool) @$request->getQueryParams()['planned'] ?? null;
 
         $wsId = $argv['wsid'];
-        $entries = Income::WithRelations()->where('workspace_id', $wsId)->where('type', EntryType::incoming->value)
+        $entries = Income::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)->where('type', EntryType::incoming->value)
                  ->orderBy('date_time', 'desc');
 
         if($planned === false) {
@@ -37,78 +39,51 @@ class IncomingController extends Controller
 
     public function create(Request $request, Response $response, $argv): Response
     {
-        $this->validate($request);
-        $this->workspaceId = $argv['wsid'];
+        return DB::connection()->transaction(function () use ($request, $response, $argv): Response {
+            $this->validate($request);
+            $this->workspaceId = $argv['wsid'];
 
-        $wsId = $argv['wsid'];
-        $data = $request->getParsedBody();
+            $wsId = $argv['wsid'];
+            $data = $request->getParsedBody();
+            $this->lockWallets([$data['account_id'] ?? null, $data['transfer_id'] ?? null]);
 
-        try {
-            $this->validate($data);
-        } catch (\Exception $e) {
-            Log::warning($e->getMessage());
-            return response(
-                ['error' => $e->getMessage()],
-                400
-            );
-        }
-
-        $data['workspace_id'] = $wsId;
-        $data['planned'] = $this->isPlanned($data['date_time']);
-        $data['uuid'] = \Ramsey\Uuid\Uuid::uuid4();
-        $data['type'] = EntryType::incoming->value;
-        
-        $incoming = new Income();
-        $incoming->fill($data);
-        $incoming->save();
-
-        if(!empty($data['labels'])) {
-            foreach($data['labels'] as $label) {
-                $label = $this->createOrGetLabel($label['name'], $label['color']);
-                $incoming->labels()->attach($label);
+            try {
+                $this->validate($data);
+            } catch (\Exception $e) {
+                Log::warning($e->getMessage());
+                return response(
+                    ['error' => $e->getMessage()],
+                    400
+                );
             }
-        }
 
-        return response(
-            $incoming->toArray(),
-            201
-        );
+            $data['workspace_id'] = $wsId;
+            $data['planned'] = $this->isPlanned($data['date_time']);
+            $data['uuid'] = \Ramsey\Uuid\Uuid::uuid4();
+            $data['type'] = EntryType::incoming->value;
+        
+            $incoming = new Income();
+            $incoming->fill($data);
+            $incoming->save();
 
+            if(!empty($data['labels'])) {
+                foreach($data['labels'] as $label) {
+                    $label = $this->createOrGetLabel($label['name'], $label['color']);
+                    $incoming->labels()->attach($label);
+                }
+            }
+
+            return response(
+                $incoming->toArray(),
+                201
+            );
+        });
     }
 
     public function update(Request $request, Response $response, $argv): Response
     {
         $this->validate($request);
-        $this->workspaceId = $argv['wsid'];
-
-        $wsId = $argv['wsid'];
-        $entryId = $argv['uuid'];
-        $entries = Income::where('workspace_id', $wsId)->where('uuid', $entryId)->get();
-        $oldEntry = clone $entries->first();
-
-        if ($entries->isEmpty()) {
-            return response([], 404);
-        }
-
-        $entry = $entries->first();
-
-        $data = $request->getParsedBody();
-        $data['planned'] = $this->isPlanned($data['date_time']);
-        $data['labels'] = $this->withoutSyncLabelForEditedImport($entry, $data['labels'] ?? []);
-        
-        $entry->update($data);
-
-        $entry->labels()->detach();
-        if(!empty($data['labels'])) {
-            foreach($data['labels'] as $label) {
-                $label = $this->createOrGetLabel($label['name'], $label['color']);
-                $entry->labels()->attach($label);
-            }
-        }
-        
-        return response(
-            $entry->toArray()
-        );
+        return $this->updateCategorizedEntry(new Income(), $request->getParsedBody(), $argv);
     }
 
     protected function validate(Request|array $request) 

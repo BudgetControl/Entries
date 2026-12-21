@@ -1,6 +1,8 @@
 <?php
 namespace Budgetcontrol\Entry\Controller;
 
+use Illuminate\Database\Capsule\Manager as DB;
+
 use Illuminate\Support\Facades\Log;
 use Budgetcontrol\Library\Model\Saving;
 use Illuminate\Support\Facades\Validator;
@@ -30,7 +32,7 @@ class SavingController extends Controller {
             );
         }
 
-        $entries = Saving::WithRelations()->where('workspace_id', $wsId)
+        $entries = Saving::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)
         ->where('goal_id', $goalId)
         ->where('type', EntryType::saving->value)
                  ->orderBy('date_time', 'desc');
@@ -52,7 +54,7 @@ class SavingController extends Controller {
     {
         $wsId = $argv['wsid'];
         $entryId = $argv['uuid'];
-        $entries = Saving::WithRelations()->where('workspace_id', $wsId)->where('uuid', $entryId)->get();
+        $entries = Saving::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)->where('uuid', $entryId)->get();
 
         if ($entries->isEmpty()) {
             return response([], 404);
@@ -65,86 +67,61 @@ class SavingController extends Controller {
 
     public function create(Request $request, Response $response, $argv): Response
     {
-        $this->validate($request);
-        $this->workspaceId = $argv['wsid'];
+        return DB::connection()->transaction(function () use ($request, $response, $argv): Response {
+            $this->validate($request);
+            $this->workspaceId = $argv['wsid'];
 
-        $wsId = $argv['wsid'];
-        $data = $request->getParsedBody();
+            $wsId = $argv['wsid'];
+            $data = $request->getParsedBody();
+            $this->lockWallets([$data['account_id'] ?? null, $data['transfer_id'] ?? null]);
 
-        try {
-            $this->validate($data);
-        } catch (\Exception $e) {
-            Log::warning($e->getMessage());
-            return response(
-                ['error' => $e->getMessage()],
-                400
-            );
-        }
-
-        try {
-            $data['goal_id'] = $this->getIdOfGoal($data['goal_id']);
-        } catch (ValidationException $e) {
-            Log::warning($e->getMessage());
-            return response(
-                ['error' => $e->getMessage()],
-                404
-            );
-        }
-
-        $data['workspace_id'] = $wsId;
-        $data['planned'] = $this->isPlanned($data['date_time']);
-        $data['uuid'] = \Ramsey\Uuid\Uuid::uuid4();
-        $data['type'] = EntryType::saving->value;
-        
-        $saving = new Saving();
-        $saving->fill($data);
-        $saving->save();
-
-        if(!empty($data['labels'])) {
-            foreach($data['labels'] as $label) {
-                $label = $this->createOrGetLabel($label['name'], $label['color']);
-                $saving->labels()->attach($label);
+            try {
+                $this->validate($data);
+            } catch (\Exception $e) {
+                Log::warning($e->getMessage());
+                return response(
+                    ['error' => $e->getMessage()],
+                    400
+                );
             }
-        }
 
-        return response(
-            $saving->toArray(),
-            201
-        );
+            try {
+                $data['goal_id'] = $this->getIdOfGoal($data['goal_id']);
+            } catch (ValidationException $e) {
+                Log::warning($e->getMessage());
+                return response(
+                    ['error' => $e->getMessage()],
+                    404
+                );
+            }
 
+            $data['workspace_id'] = $wsId;
+            $data['planned'] = $this->isPlanned($data['date_time']);
+            $data['uuid'] = \Ramsey\Uuid\Uuid::uuid4();
+            $data['type'] = EntryType::saving->value;
+        
+            $saving = new Saving();
+            $saving->fill($data);
+            $saving->save();
+
+            if(!empty($data['labels'])) {
+                foreach($data['labels'] as $label) {
+                    $label = $this->createOrGetLabel($label['name'], $label['color']);
+                    $saving->labels()->attach($label);
+                }
+            }
+
+            return response(
+                $saving->toArray(),
+                201
+            );
+        });
     }
 
     public function update(Request $request, Response $response, $argv): Response
     {
         $this->validate($request);
-        $this->workspaceId = $argv['wsid'];
-
-        $wsId = $argv['wsid'];
-        $entryId = $argv['uuid'];
-        $entries = Saving::where('workspace_id', $wsId)->where('uuid', $entryId)->get();
-
-        if ($entries->isEmpty()) {
-            return response([], 404);
-        }
-
-        $entry = $entries->first();
-
-        $data = $request->getParsedBody();
-        $data['planned'] = $this->isPlanned($data['date_time']);
-        
-        $entry->update($data);
-
-        $entry->labels()->detach();
-        if(!empty($data['labels'])) {
-            foreach($data['labels'] as $label) {
-                $label = $this->createOrGetLabel($label['name'], $label['color']);
-                $entry->labels()->attach($label);
-            }
-        }
-
-        return response(
-            $entry->toArray()
-        );
+        return $this->updateCategorizedEntry(new Saving(), $request->getParsedBody(), $argv);
     }
 
     protected function validate(Request|array $request) 

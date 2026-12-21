@@ -31,6 +31,45 @@ class Controller {
         }));
     }
 
+    protected function updateCategorizedEntry(Entry $model, array $data, array $args, ?callable $prepare = null): Response
+    {
+        $this->workspaceId = $args['wsid'];
+
+        return DB::connection()->transaction(function () use ($model, $data, $args, $prepare) {
+            $group = $this->lockEntryGroup($args['uuid'], $this->workspaceId, $model);
+            $entry = $group->firstWhere('uuid', $args['uuid']);
+            if ($entry === null) {
+                return response([], 404);
+            }
+            $this->lockWallets([...$group->pluck('account_id')->all(), $data['account_id'] ?? null]);
+
+            // Converting a transfer to an ordinary entry removes its other half atomically.
+            if ($entry->transfer_relation) {
+                $other = $group->firstWhere('uuid', $entry->transfer_relation);
+                if (!$other) return response([], 409);
+                $other->delete();
+                $data['transfer_relation'] = null;
+                $data['transfer_id'] = null;
+                $data['transfer'] = false;
+            }
+            $data['type'] = $model->type;
+            $data['workspace_id'] = $this->workspaceId;
+            if ($prepare !== null) $data = $prepare($data);
+
+            $data['planned'] = $this->isPlanned($data['date_time']);
+            $labels = $this->withoutSyncLabelForEditedImport($entry, $data['labels'] ?? []);
+            $entry->update($data);
+
+            $entry->labels()->detach();
+            foreach ($labels as $labelData) {
+                $label = $this->createOrGetLabel($labelData['name'], $labelData['color']);
+                $entry->labels()->attach($label);
+            }
+
+            return response($entry->toArray());
+        });
+    }
+
     private readonly EntryInterface $oldEntry;
     protected int $workspaceId;
 
@@ -47,7 +86,7 @@ class Controller {
     {
         $wsId = $argv['wsid'];
         $entryId = $argv['uuid'];
-        $entries = Entry::WithRelations()->where('workspace_id', $wsId)->where('uuid', $entryId)
+        $entries = Entry::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)->where('uuid', $entryId)
         ->where('deleted_at', null)
         ->first();
 
@@ -63,17 +102,39 @@ class Controller {
 
     public function delete(Request $request, Response $response, $argv): Response
     {
-        $wsId = $argv['wsid'];
-        $entryId = $argv['uuid'];
-        $entries = Entry::where('workspace_id', $wsId)->where('uuid', $entryId)->first();
+        return DB::connection()->transaction(function () use ($argv): Response {
+            $group = $this->lockEntryGroup($argv['uuid'], (int) $argv['wsid']);
+            $entry = $group->firstWhere('uuid', $argv['uuid']);
+            if (!$entry) return response([], 404);
+            if ($entry->transfer_relation && !$group->firstWhere('uuid', $entry->transfer_relation)) {
+                return response([], 409);
+            }
+            $this->lockWallets($group->pluck('account_id')->all());
+            foreach ($group as $item) $item->delete();
+            return response([], 204);
+        });
+    }
 
-        if (empty($entries)) {
-            return response([], 404);
+    protected function lockWallets(array $ids): void
+    {
+        DB::table('wallets')->whereIn('id', array_values(array_filter($ids)))
+            ->orderBy('id')->lockForUpdate()->get();
+    }
+
+    protected function lockEntryGroup(string $uuid, int $workspaceId, ?Entry $model = null): \Illuminate\Database\Eloquent\Collection
+    {
+        $model ??= new Entry();
+        $seed = $model->newQuery()->where('workspace_id', $workspaceId)->where('uuid', $uuid)->first();
+        if (!$seed) return $model->newCollection();
+        $group = $model->newQuery()->whereIn('uuid', array_filter([$uuid, $seed->transfer_relation]))
+            ->orderBy('uuid')->lockForUpdate()->get();
+        $entry = $group->firstWhere('uuid', $uuid);
+        if (!$entry || $entry->workspace_id != $workspaceId || $entry->transfer_relation !== $seed->transfer_relation) {
+            return $model->newCollection();
         }
-
-        $entries->delete();
-
-        return response([], 204);
+        $other = $group->firstWhere('uuid', $entry->transfer_relation);
+        if ($other && $other->transfer_relation !== $entry->uuid) return $model->newCollection();
+        return $group;
     }
 
     /**

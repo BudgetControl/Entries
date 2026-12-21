@@ -24,6 +24,7 @@ final class SyncExpenseController extends Controller
         }
         if (!Wallet::where('id', $data['account_id'])->where('workspace_id', $wsId)->exists()) return response(['error' => 'Wallet not found'], 422);
         $result = DB::connection()->transaction(function () use ($data, $wsId) {
+            $this->lockWallets([$data['account_id']]);
             $uuid = Uuid::uuid4()->toString();
             $inserted = DB::table('sync_imported_expenses')->insertOrIgnore(['workspace_id' => $wsId, 'source_hash' => $data['source_hash'], 'entry_uuid' => $uuid, 'created_at' => gmdate('Y-m-d H:i:s')]);
             if (!$inserted) return 'duplicate';
