@@ -6,6 +6,7 @@ use Budgetcontrol\Library\Entity\Entry;
 use Budgetcontrol\Library\Model\Goal;
 use Budgetcontrol\Library\Model\Wallet;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
 
 class BaseCase extends \PHPUnit\Framework\TestCase
 {
@@ -23,6 +24,11 @@ class BaseCase extends \PHPUnit\Framework\TestCase
         // Call the function you want to run at the start of each test
         Wallet::find(1)->update(['balance' => 0]);
         Goal::find(1)->update(['balance' => 0]);
+    }
+
+    protected function walletBalance(int $walletId = 1): float
+    {
+        return (float) DB::table('aggregated_balances')->where('id', $walletId)->value('balance');
     }
     
     /**
