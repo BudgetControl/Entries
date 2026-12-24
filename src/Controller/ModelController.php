@@ -15,7 +15,7 @@ class ModelController extends Controller
     public function list(Request $request, Response $response, $argv): Response
     {
         $wsId = $argv['wsid'];
-        $entries = Model::WithRelations()->where('workspace_id', $wsId);
+        $entries = Model::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId);
 
         if(!is_null(@$request->getQueryParams()['filters'])) {
             $filters = new Filter($request->getQueryParams()['filters']);
@@ -124,7 +124,7 @@ class ModelController extends Controller
     {
         $wsId = $argv['wsid'];
         $entryId = $argv['uuid'];
-        $entries = Model::WithRelations()->where('workspace_id', $wsId)->where('uuid', $entryId)
+        $entries = Model::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)->where('uuid', $entryId)
         ->where('deleted_at', null)
         ->first();
 

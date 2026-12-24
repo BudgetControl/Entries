@@ -5,7 +5,6 @@ namespace Budgetcontrol\Test\Integration;
 use MLAB\PHPITest\Entity\Json;
 use MLAB\PHPITest\Service\HttpRequest;
 use Budgetcontrol\Library\Entity\Entry;
-use Budgetcontrol\Library\Model\Wallet;
 use MLAB\PHPITest\Assertions\JsonAssert;
 use Slim\Http\Interfaces\ResponseInterface;
 use Budgetcontrol\Test\BaseCase;
@@ -63,6 +62,7 @@ class IncomeApiTest extends BaseCase
 
     public function test_create_incoming_data()
     {
+        $walletBalanceBefore = $this->walletBalance();
         $payload = $this->makeRequest(100);
 
         $request = $this->createMock(ServerRequestInterface::class);
@@ -78,12 +78,12 @@ class IncomeApiTest extends BaseCase
         $this->assertTrue($contentResult['type'] === Entry::incoming->value);
         $this->assertNotEmpty(EntryModel::where('uuid', $contentResult['uuid'])->first());
 
-        $wallet = Wallet::find(1);
-        $this->assertEquals(100, $wallet->balance);
+        $this->assertEquals(100, $this->walletBalance() - $walletBalanceBefore);
     }
 
     public function test_update_incoming_data()
     {
+        $walletBalanceBefore = $this->walletBalance();
         $payload = $this->makeRequest(300);
 
         $request = $this->createMock(ServerRequestInterface::class);
@@ -100,8 +100,7 @@ class IncomeApiTest extends BaseCase
         $this->assertTrue($contentResult['type'] === Entry::incoming->value);
         $this->assertTrue($contentResult['amount'] === 300);
 
-        $wallet = Wallet::find(1);
-        $this->assertEquals(-200, $wallet->balance);
+        $this->assertEquals(-200, $this->walletBalance() - $walletBalanceBefore);
     }
 
     public function test_delete_data()
@@ -120,6 +119,7 @@ class IncomeApiTest extends BaseCase
 
     public function test_create_incoming_data_with_labels()
     {
+        $walletBalanceBefore = $this->walletBalance();
         $payload = $this->makeRequest(100);
         $payload['confirm'] = false;
         $payload['labels'] = [
@@ -146,15 +146,15 @@ class IncomeApiTest extends BaseCase
         $this->assertTrue($contentResult['type'] === Entry::incoming->value);
         $this->assertNotEmpty(EntryModel::where('uuid', $contentResult['uuid'])->first());
 
-        $wallet = Wallet::find(1);
         $enstry = EntryModel::where('uuid', $contentResult['uuid'])->with('labels')->first();
-        $this->assertEquals(100, $wallet->balance);
+        $this->assertEquals(100, $this->walletBalance() - $walletBalanceBefore);
         $this->assertCount(2, $enstry->labels);
         
     }
 
     public function test_create_incoming_data_with_new_labels()
     {
+        $walletBalanceBefore = $this->walletBalance();
         $payload = $this->makeRequest(900);
         $payload['confirm'] = false;
         $payload['labels'] = [
@@ -177,9 +177,8 @@ class IncomeApiTest extends BaseCase
         $this->assertTrue($contentResult['type'] === Entry::incoming->value);
         $this->assertNotEmpty(EntryModel::where('uuid', $contentResult['uuid'])->first());
 
-        $wallet = Wallet::find(1);
         $enstry = EntryModel::where('uuid', $contentResult['uuid'])->with('labels')->first();
-        $this->assertEquals(900, $wallet->balance);
+        $this->assertEquals(900, $this->walletBalance() - $walletBalanceBefore);
         $this->assertCount(1, $enstry->labels);
         
     }

@@ -21,7 +21,7 @@ class TransferController extends Controller
         $planned = (bool) @$request->getQueryParams()['planned'] ?? null;
 
         $wsId = $argv['wsid'];
-        $entries = Transfer::WithRelations()->where('workspace_id', $wsId)->where('type', EntryType::transfer->value)
+        $entries = Transfer::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)->where('type', EntryType::transfer->value)
                  ->orderBy('date_time', 'desc');
 
         if($planned === false) {
@@ -41,7 +41,7 @@ class TransferController extends Controller
     {
         $wsId = $argv['wsid'];
         $entryId = $argv['uuid'];
-        $entries = Transfer::WithRelations()->where('workspace_id', $wsId)->where('uuid', $entryId)->first();
+        $entries = Transfer::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)->where('uuid', $entryId)->first();
 
         if (empty($entries)) {
             return response([], 404);
@@ -54,79 +54,83 @@ class TransferController extends Controller
 
     public function create(Request $request, Response $response, $argv): Response
     {
-        $this->validate($request);
-        $this->workspaceId = $argv['wsid'];
+        return DB::connection()->transaction(function () use ($request, $response, $argv): Response {
+            $this->validate($request);
+            $this->workspaceId = $argv['wsid'];
         
-        $wsId = $argv['wsid'];
-        $data = $request->getParsedBody();
+            $wsId = $argv['wsid'];
+            $data = $request->getParsedBody();
+            $this->lockWallets([$data['account_id'] ?? null, $data['transfer_id'] ?? null]);
 
-        try {
-            $this->validate($data);
-        } catch (\Exception $e) {
-            Log::warning($e->getMessage());
-            return response(
-                ['error' => $e->getMessage()],
-                400
-            );
-        }
-
-        $data['workspace_id'] = $wsId;
-        // transfer relation transfer_id
-        $data['amount'] = $data['amount'] * -1;
-        $data['planned'] = $this->isPlanned($data['date_time']);
-        $data['uuid'] = \Ramsey\Uuid\Uuid::uuid4();
-        $data['type'] = EntryType::transfer->value;
-
-        $transfer = new Transfer();
-        $transfer->fill($data);
-        $transfer->save();
-
-        if(!empty($data['labels'])) {
-            foreach($data['labels'] as $label) {
-                $label = $this->createOrGetLabel($label['name'], $label['color']);
-                $transfer->labels()->attach($label);
+            try {
+                $this->validate($data);
+            } catch (\Exception $e) {
+                Log::warning($e->getMessage());
+                return response(
+                    ['error' => $e->getMessage()],
+                    400
+                );
             }
-        }
-        
-        // now save new entry transfer with inverted amount
-        $data = $request->getParsedBody();
-        if(!empty($data['workspace_id'])) {
-            $data['workspace_id'] = $this->findWorkspaceId($data['workspace_id']);
-        } else {
+
             $data['workspace_id'] = $wsId;
-        }
+            // transfer relation transfer_id
+            $data['amount'] = $data['amount'] * -1;
+            $data['planned'] = $this->isPlanned($data['date_time']);
+            $data['uuid'] = \Ramsey\Uuid\Uuid::uuid4();
+            $data['type'] = EntryType::transfer->value;
 
-        $data['amount'] = $data['amount'];
-        $data['transfer_id'] = $transfer->account_id;
-        $data['account_id'] = $transfer->transfer_id ?: null;
-        $data['uuid'] = \Ramsey\Uuid\Uuid::uuid4();
+            $transfer = new Transfer();
+            $transfer->fill($data);
+            $transfer->save();
 
-        $transferTo = new Transfer();
-        $transferTo->fill($data);
-        $transferTo->save();
-
-        if(!empty($data['labels'])) {
-            foreach($data['labels'] as $label) {
-                $label = $this->createOrGetLabel($label['name'], $label['color']);
-                $transferTo->labels()->attach($label);
+            if(!empty($data['labels'])) {
+                foreach($data['labels'] as $label) {
+                    $label = $this->createOrGetLabel($label['name'], $label['color']);
+                    $transfer->labels()->attach($label);
+                }
             }
-        }
+        
+            // now save new entry transfer with inverted amount
+            $data = $request->getParsedBody();
+            if(!empty($data['workspace_id'])) {
+                $data['workspace_id'] = $this->findWorkspaceId($data['workspace_id']);
+            } else {
+                $data['workspace_id'] = $wsId;
+            }
 
-        // set the transfer relations
-        $transfer->transfer_relation = $transferTo->uuid;
-        $transferTo->transfer_relation = $transfer->uuid;
+            $data['planned'] = $this->isPlanned($data['date_time']);
+            $data['type'] = EntryType::transfer->value;
+            $data['amount'] = $data['amount'];
+            $data['transfer_id'] = $transfer->account_id;
+            $data['account_id'] = $transfer->transfer_id ?: null;
+            $data['uuid'] = \Ramsey\Uuid\Uuid::uuid4();
 
-        $transfer->save();
-        $transferTo->save();
+            $transferTo = new Transfer();
+            $transferTo->fill($data);
+            $transferTo->save();
 
-        return response(
-            [
-                'transfer_this' => $transfer->toArray(),
-                'to_this' => $transferTo->toArray()
-            ],
-            201
-        );
+            if(!empty($data['labels'])) {
+                foreach($data['labels'] as $label) {
+                    $label = $this->createOrGetLabel($label['name'], $label['color']);
+                    $transferTo->labels()->attach($label);
+                }
+            }
 
+            // set the transfer relations
+            $transfer->transfer_relation = $transferTo->uuid;
+            $transferTo->transfer_relation = $transfer->uuid;
+
+            $transfer->save();
+            $transferTo->save();
+
+            return response(
+                [
+                    'transfer_this' => $transfer->toArray(),
+                    'to_this' => $transferTo->toArray()
+                ],
+                201
+            );
+        });
     }
 
     public function update(Request $request, Response $response, $argv): Response
@@ -138,20 +142,14 @@ class TransferController extends Controller
         $wsId = $argv['wsid'];
         $entryId = $argv['uuid'];
 
-        $transfer = Transfer::where('workspace_id', $wsId)->where('uuid', $entryId)->first();
-        if (!$transfer) {
-            return response([], 404);
-        }
-
-        $convertingExpense = $transfer->type === EntryType::expenses->value && !$transfer->transfer_relation;
-        $transferTo = $transfer->transfer_relation
-            ? Transfer::where('workspace_id', $wsId)->where('uuid', $transfer->transfer_relation)->first()
-            : null;
-        if (!$transferTo && !$convertingExpense) {
-            return response([], 404);
-        }
-
-        return DB::connection()->transaction(function () use ($request, $data, $wsId, $transfer, $transferTo, $convertingExpense) {
+        return DB::connection()->transaction(function () use ($request, $data, $wsId, $entryId) {
+            $group = $this->lockEntryGroup($entryId, (int) $wsId, new Transfer());
+            $transfer = $group->firstWhere('uuid', $entryId);
+            if (!$transfer) return response([], 404);
+            $convertingExpense = $transfer->type === EntryType::expenses->value && !$transfer->transfer_relation;
+            $transferTo = $group->firstWhere('uuid', $transfer->transfer_relation);
+            if (!$transferTo && !$convertingExpense) return response([], 404);
+            $this->lockWallets([...$group->pluck('account_id')->all(), $data['account_id'] ?? null, $data['transfer_id'] ?? null]);
             $data['workspace_id'] = $wsId;
             $data['amount'] = $data['amount'] * -1;
             $data['planned'] = $this->isPlanned($data['date_time']);
@@ -218,20 +216,7 @@ class TransferController extends Controller
 
     public function delete(Request $request, Response $response, $argv): Response
     {
-        $wsId = $argv['wsid'];
-        $entryId = $argv['uuid'];
-
-        $transfer = Transfer::where('workspace_id', $wsId)->where('uuid', $entryId)->first();
-        $transferTo = Transfer::where('uuid', $transfer->transfer_relation)->first();
-
-        if (empty($transfer) || empty($transferTo)) {
-            return response([], 404);
-        }
-
-        $transfer->delete();
-        $transferTo->delete();
-
-        return response([], 204);
+        return parent::delete($request, $response, $argv);
     }
 
     protected function validate(Request|array $request) 

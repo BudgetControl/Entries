@@ -18,7 +18,7 @@ class PlannedEntryController extends DebitController
     public function list(Request $request, Response $response, $argv): Response
     {
         $wsId = $argv['wsid'];
-        $entries = PlannedEntry::WithRelations()->where('workspace_id', $wsId);
+        $entries = PlannedEntry::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId);
 
         if(!is_null(@$request->getQueryParams()['filters'])) {
             $filters = new Filter($request->getQueryParams()['filters']);
@@ -148,7 +148,7 @@ class PlannedEntryController extends DebitController
     {
         $wsId = $argv['wsid'];
         $entryId = $argv['uuid'];
-        $entries = PlannedEntry::WithRelations()->where('workspace_id', $wsId)->where('uuid', $entryId)
+        $entries = PlannedEntry::WithRelations()->with(['wallet' => static fn ($query) => $query->from('aggregated_balances as wallets')])->where('workspace_id', $wsId)->where('uuid', $entryId)
         ->where('deleted_at', null)
         ->first();
 
